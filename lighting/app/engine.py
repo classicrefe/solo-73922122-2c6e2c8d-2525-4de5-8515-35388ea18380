@@ -36,23 +36,37 @@ class LightingEngine:
 
     def __init__(self) -> None:
         self._lock = RLock()
-        self.reset()
+        self._revision: int = 0
+        with self._lock:
+            self._reset_state_locked()
+
+    @property
+    def revision(self) -> int:
+        """单调递增的可见状态版本；复位也一定会产生新版本。"""
+        with self._lock:
+            return self._revision
 
     # ------------------------------------------------------------------ #
     # 基础状态
     # ------------------------------------------------------------------ #
     def reset(self) -> None:
         with self._lock:
-            self.now_ms: int = 0
-            # 当前场景段：[start_ms, end_ms] 内从 start_level 匀速到 target_level
-            self.fade_start_ms: int = 0
-            self.fade_end_ms: int = 0
-            self.fade_start_level: float = 0.0
-            self.scene_target: float = 0.0
-            # 实亮 / 控制模式 / 推子位置
-            self.actual_level: float = 0.0
-            self.mode: str = "scene"  # scene | fader | chase
-            self.fader_position: float = 0.0
+            self._reset_state_locked()
+            # 复位是显式信号：即使复位前后的可见快照完全相同，也必须唤醒
+            # 所有长轮询等待者。
+            self._revision += 1
+
+    def _reset_state_locked(self) -> None:
+        self.now_ms: int = 0
+        # 当前场景段：[start_ms, end_ms] 内从 start_level 匀速到 target_level
+        self.fade_start_ms: int = 0
+        self.fade_end_ms: int = 0
+        self.fade_start_level: float = 0.0
+        self.scene_target: float = 0.0
+        # 实亮 / 控制模式 / 推子位置
+        self.actual_level: float = 0.0
+        self.mode: str = "scene"  # scene | fader | chase
+        self.fader_position: float = 0.0
 
     # ------------------------------------------------------------------ #
     # 场景亮度：分段匀速线性函数
@@ -76,8 +90,9 @@ class LightingEngine:
         if delta_ms < 0:
             raise ValueError("delta_ms 不能为负")
         with self._lock:
+            before = self._snapshot_locked()
             if delta_ms == 0:
-                return self.snapshot()
+                return self._finish_mutation_locked(before)
 
             end_time = self.now_ms + delta_ms
 
@@ -85,7 +100,7 @@ class LightingEngine:
                 # 接管期间实亮始终等于推子位置，场景在后台继续走
                 self.now_ms = end_time
                 self.actual_level = _clamp(self.fader_position)
-                return self.snapshot()
+                return self._finish_mutation_locked(before)
 
             # scene / chase 都以场景曲线为基准。追赶时按场景淡变结束点把区间切段，
             # 保证每一小段内场景亮度匀速线性，追平时刻可精确解析。
@@ -107,7 +122,7 @@ class LightingEngine:
                 # 段内追平时模式已切回 scene，下一轮循环即按场景跟随到区间末尾
 
             self.actual_level = _clamp(self.actual_level)
-            return self.snapshot()
+            return self._finish_mutation_locked(before)
 
     def _advance_chase_segment(self, t0: int, t1: int) -> int:
         """在 [t0, t1] 内推进追赶；该段内场景亮度匀速线性。
@@ -158,6 +173,7 @@ class LightingEngine:
         if duration_ms < 0:
             raise ValueError("duration_ms 不能为负")
         with self._lock:
+            before = self._snapshot_locked()
             current_scene = self.scene_level_at(self.now_ms)
             self.fade_start_ms = self.now_ms
             self.fade_end_ms = self.now_ms + int(duration_ms)
@@ -175,7 +191,7 @@ class LightingEngine:
                 if abs(self.actual_level - self.scene_level_at(self.now_ms)) <= _EPS:
                     self.mode = "scene"
                     self.actual_level = self.scene_level_at(self.now_ms)
-            return self.snapshot()
+            return self._finish_mutation_locked(before)
 
     # ------------------------------------------------------------------ #
     # 推子：只有“移动扫过实亮”才接管；灯光扫过静止推子不接管
@@ -184,6 +200,7 @@ class LightingEngine:
         if not 0.0 <= position <= 100.0:
             raise ValueError("position 必须在 0~100 之间")
         with self._lock:
+            before = self._snapshot_locked()
             old = self.fader_position
             new = _clamp(position)
             self.fader_position = new
@@ -196,13 +213,14 @@ class LightingEngine:
                 # 已接管：实亮始终取推子位置
                 self.actual_level = new
             # 其余情况（静止、或移动但没扫到实亮）：实亮与模式均不变
-            return self.snapshot()
+            return self._finish_mutation_locked(before)
 
     # ------------------------------------------------------------------ #
     # 交还：进入追赶，以 20 pp/s 追场景，追上自动跟随
     # ------------------------------------------------------------------ #
     def release(self) -> dict:
         with self._lock:
+            before = self._snapshot_locked()
             if self.mode != "fader":
                 raise StateError("当前不是推子接管状态，无需交还")
             scene_now = self.scene_level_at(self.now_ms)
@@ -212,27 +230,41 @@ class LightingEngine:
                 self.actual_level = scene_now
             else:
                 self.mode = "chase"
-            return self.snapshot()
+            return self._finish_mutation_locked(before)
 
     # ------------------------------------------------------------------ #
-    # 查询
+    # 查询与版本
     # ------------------------------------------------------------------ #
+    def _snapshot_locked(self) -> dict:
+        scene = self.scene_level_at(self.now_ms)
+        return {
+            "clock_ms": self.now_ms,
+            "scene_level": round(scene, 4),
+            "actual_level": round(_clamp(self.actual_level), 4),
+            "fader_position": round(self.fader_position, 4),
+            "control_mode": self.mode,
+            "scene": {
+                "target_level": round(self.scene_target, 4),
+                "fade_start_ms": self.fade_start_ms,
+                "fade_end_ms": self.fade_end_ms,
+                "fade_start_level": round(self.fade_start_level, 4),
+            },
+        }
+
+    def _finish_mutation_locked(self, before: dict, *, force: bool = False) -> dict:
+        """按 /state 可见字段决定是否产生新版本。
+
+        一次操作从可见状态 A 到 B、再从 B 回到 A 时，两次操作前后的快照都
+        不相同，因此都会递增版本；客户端即使跳过 B，也能凭旧标记发现更新。
+        """
+        after = self._snapshot_locked()
+        if force or after != before:
+            self._revision += 1
+        return after
+
     def snapshot(self) -> dict:
         with self._lock:
-            scene = self.scene_level_at(self.now_ms)
-            return {
-                "clock_ms": self.now_ms,
-                "scene_level": round(scene, 4),
-                "actual_level": round(_clamp(self.actual_level), 4),
-                "fader_position": round(self.fader_position, 4),
-                "control_mode": self.mode,
-                "scene": {
-                    "target_level": round(self.scene_target, 4),
-                    "fade_start_ms": self.fade_start_ms,
-                    "fade_end_ms": self.fade_end_ms,
-                    "fade_start_level": round(self.fade_start_level, 4),
-                },
-            }
+            return self._snapshot_locked()
 
 
 class StateError(RuntimeError):

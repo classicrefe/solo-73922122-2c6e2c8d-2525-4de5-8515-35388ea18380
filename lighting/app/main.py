@@ -6,11 +6,21 @@
 
 from __future__ import annotations
 
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import RedirectResponse
+import asyncio
+
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.responses import RedirectResponse, Response
 from pydantic import BaseModel, Field
 
 from .engine import LightingEngine, StateError
+from .hub import UpdateHub
+from .polling import (
+    parse_marker,
+    parse_wait_seconds,
+    raw_state_response,
+    updated_response,
+    no_update_response,
+)
 
 app = FastAPI(
     title="灯光调光演练 API",
@@ -32,6 +42,27 @@ app = FastAPI(
 )
 
 engine = LightingEngine()
+hub = UpdateHub(lambda: engine.revision)
+
+
+def _notify_if_changed(before_revision: int) -> None:
+    """命令提交后唤醒长轮询；没有新版本时不产生伪唤醒。"""
+    if engine.revision != before_revision:
+        hub.notify_all()
+
+
+async def _wait_for_disconnect(request: Request) -> bool:
+    """事件驱动地等待 ASGI http.disconnect；不读取或轮询调光引擎。"""
+    receive = getattr(request, "_receive", None)
+    if receive is None:
+        while not await request.is_disconnected():
+            await asyncio.sleep(0.1)
+        return True
+
+    while True:
+        message = await receive()
+        if message.get("type") == "http.disconnect":
+            return True
 
 
 class AdvanceRequest(BaseModel):
@@ -65,56 +96,162 @@ def root() -> RedirectResponse:
 
 
 @app.post("/advance", tags=["时钟"], summary="推进毫秒时钟")
-def advance(req: AdvanceRequest) -> dict:
+def advance(req: AdvanceRequest) -> Response:
     """推进时钟并按当前控制模式推进实亮，返回推进后的完整状态。"""
-    return engine.advance(req.delta_ms)
+    before_revision = engine.revision
+    try:
+        result = engine.advance(req.delta_ms)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    _notify_if_changed(before_revision)
+    return raw_state_response(result, engine.revision)
 
 
 @app.post("/scenes", tags=["场景"], summary="切换场景（匀速淡变）")
-def switch_scene(req: SceneRequest) -> dict:
+def switch_scene(req: SceneRequest) -> Response:
     """从**当前场景亮度**（不是实亮）起，在 duration_ms 内匀速淡变到目标亮度。
 
     接管/追赶中切景只改变后台场景曲线，实亮不跳变。
     """
     try:
-        return engine.start_scene(req.target_level, req.duration_ms)
+        before_revision = engine.revision
+        result = engine.start_scene(req.target_level, req.duration_ms)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    _notify_if_changed(before_revision)
+    return raw_state_response(result, engine.revision)
 
 
 @app.post("/fader/move", tags=["推子"], summary="移动推子（扫过实亮才接管）")
-def move_fader(req: FaderRequest) -> dict:
+def move_fader(req: FaderRequest) -> Response:
     """把推子移到新位置。
 
     - 推子发生移动、且当前实亮落在新旧位置之间（含端点）时接管，实亮取推子位置；
     - 推子静止，或移动但没扫到实亮时，灯光照常走场景/追赶，不接管。
     """
     try:
-        return engine.move_fader(req.position)
+        before_revision = engine.revision
+        result = engine.move_fader(req.position)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    _notify_if_changed(before_revision)
+    return raw_state_response(result, engine.revision)
 
 
 @app.post("/fader/release", tags=["推子"], summary="交还控制（追赶场景）")
-def release_fader() -> dict:
+def release_fader() -> Response:
     """交还推子控制权：实亮保持当前值，以 20 个百分点/秒追赶场景，追平即跟随。
 
     仅在 fader 接管状态下可调用。
     """
+    before_revision = engine.revision
     try:
-        return engine.release()
+        result = engine.release()
     except StateError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    _notify_if_changed(before_revision)
+    return raw_state_response(result, engine.revision)
 
 
-@app.get("/state", tags=["查询"], summary="查询当前状态")
-def get_state() -> dict:
-    """返回场景亮度、实亮、推子位置、控制状态及当前场景淡变参数。"""
-    return engine.snapshot()
+@app.get("/state", tags=["查询"], summary="查询当前状态 / 长轮询等待更新")
+@app.get("/state/wait", include_in_schema=False)
+@app.get("/state/poll", include_in_schema=False)
+@app.get("/state/long-poll", include_in_schema=False)
+async def get_state(
+    request: Request,
+    marker: str | None = Query(
+        default=None,
+        description="首次 /state 响应头 X-State-Marker 或 ETag 中的状态标记。",
+    ),
+    wait_ms: float | None = Query(
+        default=None,
+        ge=0,
+        le=600000,
+        description="最长等待时间，单位毫秒；传入后启用长轮询。",
+    ),
+) -> Response:
+    """返回场景亮度、实亮、推子位置、控制状态及当前场景淡变参数。
+
+    不带等待参数时保持原有即时响应和快照 JSON 格式；响应头同时给出标记：
+    ``X-State-Marker``（以及标准 ``ETag``）。
+
+    长轮询示例：
+    ``GET /state?marker=1&wait_ms=25000``。有更新时返回最新快照和新标记；
+    超时默认返回 ``{"updated": false, ...}``。也支持 ``since``/``cursor``/
+    ``version``、``timeout``（秒）和 ``If-None-Match`` 等常见写法。
+    """
+    try:
+        wait_seconds = parse_wait_seconds(request)
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail="等待时间参数必须是数字（毫秒或秒）") from exc
+
+    # 原查询：没有任何等待时间参数时，绝不改变响应体格式。
+    if wait_seconds is None:
+        revision = engine.revision
+        return raw_state_response(engine.snapshot(), revision)
+
+    current_revision = engine.revision
+    marker = parse_marker(request, current_revision)
+
+    current_revision, update_future = hub.register(marker.revision)
+    if update_future is None:
+        revision = engine.revision
+        return updated_response(
+            request,
+            engine.snapshot(),
+            revision,
+            marker.revision,
+            marker.source,
+        )
+
+    assert update_future is not None
+    disconnect_task = asyncio.create_task(_wait_for_disconnect(request))
+    try:
+        done, _pending = await asyncio.wait(
+            {update_future, disconnect_task},
+            timeout=wait_seconds,
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+
+        if update_future in done and not update_future.cancelled():
+            revision = engine.revision
+            return updated_response(
+                request,
+                engine.snapshot(),
+                revision,
+                marker.revision,
+                marker.source,
+            )
+
+        if disconnect_task in done:
+            try:
+                disconnected = disconnect_task.result()
+            except Exception:  # 断开接收协程异常时也按客户端已离开处理
+                disconnected = True
+            if disconnected:
+                # 响应已无法送达；返回值仅用于让 ASGI 调用栈正常结束。
+                return Response(status_code=499)
+
+        revision = engine.revision
+        return no_update_response(
+            request,
+            revision,
+            marker.revision,
+            marker.source,
+        )
+    finally:
+        hub.discard(update_future)
+        if not update_future.done():
+            update_future.cancel()
+        if not disconnect_task.done():
+            disconnect_task.cancel()
+            await asyncio.gather(disconnect_task, return_exceptions=True)
 
 
 @app.post("/reset", tags=["调试"], summary="复位演练台")
-def reset() -> dict:
+def reset() -> Response:
     """时钟归零、亮度归零、回到场景跟随状态，便于重新演示。"""
+    before_revision = engine.revision
     engine.reset()
-    return engine.snapshot()
+    _notify_if_changed(before_revision)
+    return raw_state_response(engine.snapshot(), engine.revision)
